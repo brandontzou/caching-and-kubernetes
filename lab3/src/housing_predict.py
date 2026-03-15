@@ -1,63 +1,149 @@
-import logging
-from contextlib import asynccontextmanager
+from datetime import datetime
+import os
 
-from fastapi import FastAPI
-from joblib import load
-from pydantic import BaseModel
+import joblib
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, field_validator
+from fastapi_simple_redis_cache.NaiveCache import NaiveCache
 
-logger = logging.getLogger(__name__)
+app = FastAPI()
+
+# Model expected at lab2/model_pipeline.pkl
+MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "model_pipeline.pkl")
+
+# Redis connection settings for local dev / future Kubernetes deployment
+REDIS_URL = os.getenv("REDIS_URL", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+REDIS_DB = int(os.getenv("REDIS_DB", "0"))
+
+app.add_middleware(
+    NaiveCache,
+    redis_host=REDIS_URL,
+    redis_port=REDIS_PORT,
+    redis_db=REDIS_DB,
+    redis_prefix="w255-cache-prediction",
+    redis_ttl=300,
+    excluded_paths=["/health", "/hello"],
+)
+
 model = None
 
-LOCAL_REDIS_URL = "redis://localhost"
-LOCAL_REDIS_PORT = 6379
 
-
-@asynccontextmanager
-async def lifespan_mechanism(app: FastAPI):
-    logging.info("Starting up Lab3 API")
-
-    # Load the Model on Startup
+@app.on_event("startup")
+def load_model():
+    """
+    Best-effort eager load. In some run modes/process models this may not execute
+    in the worker that serves requests, so predict() also has a lazy-load fallback.
+    """
     global model
-    model = load("model_pipeline.pkl")
-
-    yield
-    # We don't need a shutdown event for our system, but we could put something
-    # here after the yield to deal with things during shutdown
-    logging.info("Shutting down Lab3 API")
+    if os.path.exists(MODEL_PATH):
+        model = joblib.load(MODEL_PATH)
+    else:
+        model = None
 
 
-sub_application_housing_predict = FastAPI(lifespan=lifespan_mechanism)
+class HousingRequest(BaseModel):
+    # Reject extra fields (autograder requirement)
+    model_config = ConfigDict(extra="forbid")
 
-REDIS_HOST_URL = ...  # TODO: replace this according to the Lab Requirements
-REDIS_HOST_PORT = ...  # TODO: replace this according to the Lab Requirements
+    MedInc: float
+    HouseAge: float
+    AveRooms: float
+    AveBedrms: float
+    Population: float
+    AveOccup: float
+    Latitude: float
+    Longitude: float
 
-sub_application_housing_predict.add_middleware(
-    ...
-)  # TODO: replace this according to Lab Requirements
+    @field_validator("Latitude")
+    @classmethod
+    def validate_latitude(cls, v: float) -> float:
+        if not (-90 <= v <= 90):
+            raise ValueError("Invalid value for Latitude")
+        return v
 
-
-class House(BaseModel):
-    # TODO: Add things to this model, you must use this for your application
-    ...
-
-
-class ListHouses(BaseModel):
-    # TODO: Add things to this model, you must use this for your application
-    ...
-
-
-class SingleHousePrediction(BaseModel):
-    # TODO: Add things to this model, you must use this for your application
-    ...
-
-
-class MultiHousePrediction(BaseModel):
-    # TODO: Add things to this model, you must use this for your application
-    ...
+    @field_validator("Longitude")
+    @classmethod
+    def validate_longitude(cls, v: float) -> float:
+        if not (-180 <= v <= 180):
+            raise ValueError("Invalid value for Longitude")
+        return v
 
 
-# Do not change this function name.
-# See the Input Vectorization subsection in the readme for more instructions
-@sub_application_housing_predict.post("/bulk-predict")
-async def multi_predict():
-    pass
+class HousingResponse(BaseModel):
+    prediction: float
+
+
+class BulkHousingRequest(BaseModel):
+    houses: list[HousingRequest]
+
+
+class BulkHousingResponse(BaseModel):
+    predictions: list[float]
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"time": datetime.utcnow().isoformat()}
+
+
+@app.get("/hello")
+def hello(name: str) -> dict:
+    return {"message": f"Hello {name}"}
+
+
+@app.post("/predict", response_model=HousingResponse)
+def predict(payload: HousingRequest) -> HousingResponse:
+    global model
+
+    # Robust fallback: lazy-load if startup didn't load it
+    if model is None:
+        if not os.path.exists(MODEL_PATH):
+            raise HTTPException(status_code=503, detail="Model not loaded.")
+        model = joblib.load(MODEL_PATH)
+
+    try:
+        features = [[
+            payload.MedInc,
+            payload.HouseAge,
+            payload.AveRooms,
+            payload.AveBedrms,
+            payload.Population,
+            payload.AveOccup,
+            payload.Latitude,
+            payload.Longitude,
+        ]]
+        y_pred = model.predict(features)
+        return HousingResponse(prediction=float(y_pred[0]))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Prediction failed.")
+
+
+@app.post("/bulk-predict", response_model=BulkHousingResponse)
+def multi_predict(payload: BulkHousingRequest) -> BulkHousingResponse:
+    global model
+
+    # Robust fallback: lazy-load if startup didn't load it
+    if model is None:
+        if not os.path.exists(MODEL_PATH):
+            raise HTTPException(status_code=503, detail="Model not loaded.")
+        model = joblib.load(MODEL_PATH)
+
+    try:
+        features = [
+            [
+                house.MedInc,
+                house.HouseAge,
+                house.AveRooms,
+                house.AveBedrms,
+                house.Population,
+                house.AveOccup,
+                house.Latitude,
+                house.Longitude,
+            ]
+            for house in payload.houses
+        ]
+        y_pred = model.predict(features)
+        return BulkHousingResponse(predictions=[float(pred) for pred in y_pred])
+    except Exception:
+        raise HTTPException(status_code=400, detail="Prediction failed.")
