@@ -92,6 +92,14 @@ class BulkHousingResponse(BaseModel):
     predictions: list[float]
 
 
+class ListHouses(BulkHousingRequest):
+    pass
+
+
+class MultiHousePrediction(BulkHousingResponse):
+    pass
+
+
 def _single_house_to_feature_row(house: House) -> list[float]:
     return [
         house.MedInc,
@@ -137,8 +145,8 @@ def predict(payload: House) -> SingleHousePrediction:
         raise HTTPException(status_code=400, detail="Prediction failed.")
 
 
-@app.post("/bulk-predict", response_model=BulkHousingResponse)
-def multi_predict(payload: BulkHousingRequest) -> BulkHousingResponse:
+@app.post("/bulk-predict", response_model=MultiHousePrediction)
+def multi_predict(payload: ListHouses) -> MultiHousePrediction:
     global model
 
     # Robust fallback: lazy-load if startup didn't load it
@@ -150,7 +158,7 @@ def multi_predict(payload: BulkHousingRequest) -> BulkHousingResponse:
     try:
         features = _bulk_houses_to_feature_matrix(payload.houses)
         y_pred = model.predict(features)
-        return BulkHousingResponse(predictions=list(map(float, y_pred)))
+        return MultiHousePrediction(predictions=list(map(float, y_pred)))
     except Exception:
         raise HTTPException(status_code=400, detail="Prediction failed.")
 
