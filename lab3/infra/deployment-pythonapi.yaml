@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: pythonapi
+  name: python-api-deployment
   namespace: w255
   labels:
     app: pythonapi
@@ -40,7 +40,7 @@ spec:
               done
       containers:
         - name: pythonapi
-          image: lab3:v2
+          image: lab3:latest
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
